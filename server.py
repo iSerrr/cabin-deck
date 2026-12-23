@@ -1,6 +1,7 @@
 """Cab Deck server: serves the tablet panel, presses vJoy buttons and
 reports truck state from game telemetry. Two more ports serve the read-only
 Alpha Gen instrument cluster: v1 dials (dash/index.html) and v2 bars (dash/v2.html).
+A turn-signal stalk wired to an Arduino (read over Serial) drives the same blinker buttons.
 
 Run on Windows:  python server.py
 Run on macOS:    python server.py --dry-run
@@ -16,6 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
@@ -45,6 +47,30 @@ NAMED_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 CONTROL_TYPES = ("tap", "hold", "switch", "gauge")
 MAX_LOGGED_TEXT = 500
 MAX_LOG_LINES = 1000
+
+# Turn-signal stalk: an Arduino prints its lever state on a serial port (firmware is fixed).
+STALK_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "usb_vid": 0x2341,     # Arduino Leonardo / Pro Micro (ATmega32U4)
+    "usb_pid": 0x8036,
+    "port": None,          # None: find the port by the USB ids above
+    "baud": 115200,
+    "left": "cab_deck_btn_003",
+    "right": "cab_deck_btn_004",
+    "debounce_ms": 60,
+    "stale_s": 3.0,        # no readable line for this long: the lever is lost
+}
+STALK_LINE_PATTERN = re.compile(r"^\s*ADC\s*=\s*(\d+)\s+(RETURN\s+TO\s+CENTER|CENTER|LEFT|RIGHT|CHECK)\b", re.IGNORECASE)
+STALK_POSITIONS = ("LEFT", "CENTER", "RIGHT")   # any other label is a diagnostic state
+STALK_BUTTONS = {"LEFT": 1, "RIGHT": 2}         # the Arduino's own joystick buttons, for display
+STALK_BOOTLOADER_BAUD = 1200                    # opening a Leonardo at this speed resets it
+STALK_MAX_LINE = 256
+STALK_RETRY_S = 2.0
+STALK_STOP_WAIT_S = 2.0
+PREDICT_S = 0.6        # telemetry lags a tap: trust the expected result for this long
+VERIFY_S = 0.8         # then check that the game followed the lever
+STALK_JOURNAL_SIZE = 20
+STALK_JOURNAL_SHOWN = 6   # entries sent to the panels
 
 # Single press used by the SETUP page to bind a vJoy button in the game menu.
 BIND_PRESS_S = 0.15
@@ -229,6 +255,27 @@ class Perf:
 
 
 @dataclass
+class StalkState:
+    """What the turn-signal stalk says. Changed only on the event loop."""
+
+    connected: bool = False
+    status: str = "searching"
+    port: str | None = None
+    position: str | None = None     # applied (debounced) position; None until the baseline
+    candidate: str | None = None    # position waiting out the debounce
+    raw: str | None = None          # last label the firmware sent
+    adc: int | None = None
+    last_signal: int | None = None
+    ignored_lines: int = 0
+    journal: deque = field(default_factory=lambda: deque(maxlen=STALK_JOURNAL_SIZE))
+    predicted: dict[str, bool] = field(default_factory=dict)
+    predicted_until: float = 0.0
+    debounce_timer: asyncio.TimerHandle | None = None
+    verify_timer: asyncio.TimerHandle | None = None
+    closed: bool = False            # set on shutdown: late reader messages are dropped
+
+
+@dataclass
 class DeckState:
     config: dict[str, Any]
     set_button: SetButton
@@ -244,6 +291,7 @@ class DeckState:
     sockets: dict[WebSocket, Outbox] = field(default_factory=dict)
     dash_sockets: dict[WebSocket, Outbox] = field(default_factory=dict)
     perf: Perf = field(default_factory=Perf)
+    stalk: StalkState = field(default_factory=StalkState)
     dash: dict[str, Any] = field(default_factory=lambda: {"type": "dash", "live": False})
     trip: dict[str, Any] = field(default_factory=dict)
     game: dict[str, Any] = field(default_factory=lambda: {"telemetry": False})
@@ -347,6 +395,8 @@ def validate_config(raw: Any) -> dict[str, Any]:
             used_numbers[number] = control["id"]
         controls_by_id[control["id"]] = control
 
+    config["stalk"] = _validate_stalk(raw.get("stalk", {}), controls_by_id, problems)
+
     if problems:
         raise ConfigError("Invalid config.json:\n  - " + "\n  - ".join(problems))
 
@@ -446,6 +496,38 @@ def _validate_control(entry: Any, where: str, problems: list[str]) -> dict[str, 
     control["number"] = number
     control["action"] = _optional_text(entry, "action", where, problems)
     return control
+
+
+def _validate_stalk(entry: Any, controls_by_id: dict[str, Any], problems: list[str]) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        problems.append("stalk must be an object.")
+        return dict(STALK_DEFAULTS)
+    stalk = {key: entry.get(key, default) for key, default in STALK_DEFAULTS.items()}
+    if not isinstance(stalk["enabled"], bool):
+        problems.append("stalk.enabled must be true or false.")
+    for key in ("usb_vid", "usb_pid"):
+        if not _is_int_in(stalk[key], 0, 0xFFFF):
+            problems.append(f"stalk.{key} must be an integer from 0 to 65535.")
+    port = stalk["port"]
+    if port is not None and (not isinstance(port, str) or not port.strip()):
+        problems.append("stalk.port must be a port name or null.")
+    if not _is_int_in(stalk["baud"], 300, 4_000_000) or stalk["baud"] == STALK_BOOTLOADER_BAUD:
+        problems.append("stalk.baud must be an integer from 300 to 4000000, and not 1200 (it resets the Arduino).")
+    if not _is_int_in(stalk["debounce_ms"], 10, 1000):
+        problems.append("stalk.debounce_ms must be an integer from 10 to 1000.")
+    stale = stalk["stale_s"]
+    if isinstance(stale, bool) or not isinstance(stale, (int, float)) or not 1 <= stale <= 60:
+        problems.append("stalk.stale_s must be a number from 1 to 60.")
+    if stalk["enabled"] is False:
+        return stalk   # a panel without blinkers may switch the stalk off
+    for side in ("left", "right"):
+        control_id = stalk[side]
+        control = controls_by_id.get(control_id) if isinstance(control_id, str) else None
+        if control is None or control["type"] != "tap" or control["indicator"] != f"blinker_{side}":
+            problems.append(
+                f"stalk.{side}: {control_id!r} must be a tap control with indicator blinker_{side}."
+            )
+    return stalk
 
 
 def _optional_text(entry: dict[str, Any], key: str, where: str, problems: list[str]) -> str | None:
@@ -1305,6 +1387,281 @@ async def move_switch(state: DeckState, control: dict[str, Any]) -> None:
         await asyncio.sleep(gap_s)
 
 
+# --- Turn signal stalk -------------------------------------------------------
+# The reader thread only reads the serial port and posts what it sees to the event loop.
+# Everything else (state, timers, button presses) runs on the loop.
+
+
+def parse_stalk_line(line: str) -> tuple[int, str] | None:
+    """(ADC value, firmware label) of one serial line, or None if it is not a lever report."""
+    match = STALK_LINE_PATTERN.match(line)
+    if match is None:
+        return None
+    return int(match.group(1)), " ".join(match.group(2).upper().split())
+
+
+def stalk_taps(previous: str, new: str, view: dict[str, Any]) -> tuple[list[str], str]:
+    """Which blinker buttons to tap when the lever moves, and a short text for the journal.
+
+    view holds "left" / "right" (is that blinker on; None = unknown) and "hazards".
+    The blinkers are toggles in the game, so a side already in the wanted state is left alone.
+    """
+    if view["hazards"]:
+        return [], "skipped: hazards on"
+    if new in ("LEFT", "RIGHT"):
+        side = new.lower()   # the game switches the other side off by itself
+        if view[side] is True:
+            return [], f"{side} already on"
+        return [side], f"{side} on"
+    if new == "CENTER" and previous in ("LEFT", "RIGHT"):
+        side = previous.lower()   # never the other side: the tablet may have set it
+        if view[side] is False:
+            return [], f"{side} already off"
+        return [side], f"{side} off"
+    return [], "no command"
+
+
+def find_stalk_port(ports: list[Any], vid: int, pid: int) -> str | None:
+    return next((port.device for port in ports if port.vid == vid and port.pid == pid), None)
+
+
+def stalk_reader(state: DeckState, loop: asyncio.AbstractEventLoop, stop: threading.Event) -> None:
+    """Thread body: find the port, read it until an error or silence, then try again."""
+
+    def post(callback: Callable[..., None], *args: Any) -> None:
+        with suppress(RuntimeError):   # the loop is already closed: the server is stopping
+            loop.call_soon_threadsafe(callback, state, *args)
+
+    try:
+        import serial
+        from serial.tools import list_ports
+    except ImportError:
+        post(stalk_lost, "pyserial is not installed")
+        return
+
+    config = state.config["stalk"]
+    while not stop.is_set():
+        port, opened = config["port"], False
+        try:
+            port = port or find_stalk_port(list_ports.comports(), config["usb_vid"], config["usb_pid"])
+            if port is None:
+                status = f"not found (no USB device {config['usb_vid']:04X}:{config['usb_pid']:04X})"
+            else:
+                with serial.Serial(port, config["baud"], timeout=1) as link:
+                    opened = True
+                    read_stalk(link, port, config["stale_s"], stop, post)
+                status = "no data"
+        # pyserial can leak driver errors that are not OSError; the reader must survive them all.
+        except Exception as error:  # noqa: BLE001
+            status = f"disconnected: {error}" if opened else f"cannot open {port or 'the port'}: {error}"
+        if not stop.is_set():
+            post(stalk_lost, status)
+        stop.wait(STALK_RETRY_S)
+
+
+def read_stalk(link: Any, port: str, stale_s: float, stop: threading.Event, post: Callable[..., None]) -> None:
+    """Forward lines until the server stops or no readable line has come for stale_s."""
+    last_good = time.monotonic()
+    while not stop.is_set() and time.monotonic() - last_good < stale_s:
+        data = link.readline(STALK_MAX_LINE)   # b"" after the 1 s timeout, which is not an error
+        if not data:
+            continue
+        line = data.decode(errors="replace").strip()
+        reading = parse_stalk_line(line)
+        if reading is None:
+            post(stalk_ignored, line)
+            continue
+        last_good = time.monotonic()
+        post(stalk_reading, port, *reading)
+
+
+def stalk_ignored(state: DeckState, line: str) -> None:
+    stalk = state.stalk
+    if stalk.closed or not line:
+        return
+    stalk.ignored_lines += 1
+    if stalk.ignored_lines == 1:
+        log.info("stalk: ignoring unreadable lines, first one: %r", line[:MAX_LOGGED_TEXT])
+
+
+def stalk_reading(state: DeckState, port: str, adc: int, label: str) -> None:
+    """One readable line from the lever. Only a new position starts the debounce."""
+    stalk = state.stalk
+    if stalk.closed:
+        return
+    if not stalk.connected:
+        stalk.connected, stalk.status, stalk.port = True, "connected", port
+        log.info("stalk: connected on %s", port)
+    previous_label = stalk.raw
+    stalk.raw, stalk.adc, stalk.last_signal = label, adc, int(time.time())
+
+    if label not in STALK_POSITIONS:
+        cancel_stalk_timers(stalk)
+        if label != previous_label:
+            journal_stalk(stalk, stalk.position, label, "diagnostic, no command")
+            log.info("stalk: %s (ADC %d), no command", label, adc)
+        return
+    if label == stalk.position:
+        cancel_stalk_debounce(stalk)
+    elif label != stalk.candidate:
+        cancel_stalk_debounce(stalk)
+        stalk.candidate = label
+        delay_s = state.config["stalk"]["debounce_ms"] / 1000
+        stalk.debounce_timer = asyncio.get_running_loop().call_later(delay_s, apply_stalk, state)
+
+
+def stalk_lost(state: DeckState, status: str) -> None:
+    """The port is missing, closed or silent: forget the position and send nothing."""
+    stalk = state.stalk
+    if stalk.closed:
+        return
+    cancel_stalk_timers(stalk)
+    if stalk.connected:
+        journal_stalk(stalk, stalk.position, None, status)
+    if stalk.connected or status != stalk.status:
+        log.info("stalk: %s", status)
+    stalk.connected, stalk.status, stalk.port = False, status, None
+    stalk.position = stalk.raw = stalk.adc = None
+    stalk.predicted, stalk.predicted_until = {}, 0.0
+
+
+def cancel_stalk_debounce(stalk: StalkState) -> None:
+    if stalk.debounce_timer is not None:
+        stalk.debounce_timer.cancel()
+    stalk.debounce_timer = stalk.candidate = None
+
+
+def cancel_stalk_verify(stalk: StalkState) -> None:
+    if stalk.verify_timer is not None:
+        stalk.verify_timer.cancel()
+    stalk.verify_timer = None
+
+
+def cancel_stalk_timers(stalk: StalkState) -> None:
+    cancel_stalk_debounce(stalk)
+    cancel_stalk_verify(stalk)
+
+
+def journal_stalk(stalk: StalkState, previous: str | None, new: str | None, action: str) -> None:
+    stalk.journal.append({"t": int(time.time()), "from": previous, "to": new, "action": action})
+
+
+def game_blinkers(state: DeckState) -> dict[str, Any]:
+    """Blinkers and hazards as the game reports them right now; None sides without telemetry."""
+    data = read_timed(state)
+    if data is None or not data.get("sdkActive"):
+        return {"left": None, "right": None, "hazards": False}
+    return {
+        "left": bool(data.get("blinkerLeftActive")),
+        "right": bool(data.get("blinkerRightActive")),
+        "hazards": bool(data.get("lightsHazards")),
+    }
+
+
+def stalk_blinker_view(state: DeckState) -> dict[str, Any]:
+    """The game's blinkers, corrected for a tap of the stalk that telemetry may not show yet."""
+    view = game_blinkers(state)
+    if view["left"] is not None and time.monotonic() < state.stalk.predicted_until:
+        view.update(state.stalk.predicted)
+    return view
+
+
+def apply_stalk(state: DeckState) -> None:
+    """The debounce ran out: the candidate is the lever's position now."""
+    stalk = state.stalk
+    previous, new = stalk.position, stalk.candidate
+    stalk.debounce_timer = stalk.candidate = None
+    if new is None:
+        return
+    cancel_stalk_verify(stalk)
+    stalk.position = new
+    if previous is None:
+        journal_stalk(stalk, None, new, "baseline, no command")
+        log.info("stalk: starts at %s, no command", new)
+        return
+
+    view = stalk_blinker_view(state)
+    sides, action = stalk_taps(previous, new, view)
+    journal_stalk(stalk, previous, new, action)
+    if not sides:
+        log.info("stalk %s -> %s: %s", previous, new, action)
+    for side in sides:
+        tap_stalk_blinker(state, side, f"{previous} -> {new}", view)
+    if view["left"] is not None and not view["hazards"]:
+        stalk.verify_timer = asyncio.get_running_loop().call_later(VERIFY_S, verify_stalk, state, previous, new)
+
+
+def tap_stalk_blinker(state: DeckState, side: str, source: str, view: dict[str, Any]) -> None:
+    """Press a blinker button exactly as a tablet tap does, and remember the expected result."""
+    control = state.controls_by_id[state.config["stalk"][side]]
+    log.info("stalk %s: tap %s (%s)", source, control["id"], control["label"])
+    press(state, control["number"])
+    schedule_release(state, control["number"], state.config["tap_ms"] / 1000)
+    if view[side] is None:
+        return
+    other = "right" if side == "left" else "left"
+    turns_on = not view[side]
+    state.stalk.predicted = {side: turns_on, other: False if turns_on else view[other]}
+    state.stalk.predicted_until = time.monotonic() + PREDICT_S
+
+
+def verify_stalk(state: DeckState, previous: str, new: str) -> None:
+    """One corrective tap if the game did not follow a move. Never repeated: the game cancels
+    a blinker after a turn while the lever still sits at LEFT / RIGHT, and that must stay."""
+    stalk = state.stalk
+    stalk.verify_timer = None
+    if stalk.position != new or not stalk.connected:
+        return
+    view = game_blinkers(state)
+    if view["left"] is None or view["hazards"]:
+        return
+    side = (previous if new == "CENTER" else new).lower()
+    if side not in ("left", "right") or view[side] == (new != "CENTER"):
+        return
+    log.warning(
+        "stalk %s: the %s blinker did not follow the lever, sending one more tap. Check that the "
+        "Arduino's own joystick buttons are not also bound in the game.", new, side,
+    )
+    journal_stalk(stalk, previous, new, "corrected")
+    tap_stalk_blinker(state, side, f"{new} (correction)", view)
+
+
+def stalk_view(state: DeckState, journal_size: int = STALK_JOURNAL_SIZE) -> dict[str, Any]:
+    stalk = state.stalk
+    enabled = state.config["stalk"]["enabled"]
+    return {
+        "enabled": enabled,
+        "connected": stalk.connected,
+        "status": stalk.status if enabled else "disabled",
+        "port": stalk.port,
+        "position": stalk.position,
+        "raw": stalk.raw,
+        "button": STALK_BUTTONS.get(stalk.position),
+        "adc": stalk.adc,
+        "last_signal": stalk.last_signal,
+        "journal": list(stalk.journal)[-journal_size:],
+    }
+
+
+def start_stalk(state: DeckState, stop: threading.Event) -> threading.Thread | None:
+    if not state.config["stalk"]["enabled"]:
+        return None
+    thread = threading.Thread(
+        target=stalk_reader, args=(state, asyncio.get_running_loop(), stop), name="stalk", daemon=True
+    )
+    thread.start()
+    return thread
+
+
+async def stop_stalk(state: DeckState, thread: threading.Thread | None, stop: threading.Event) -> None:
+    """Silence the lever before the buttons are released, then let the reader close its port."""
+    state.stalk.closed = True
+    cancel_stalk_timers(state.stalk)
+    stop.set()
+    if thread is not None:
+        await asyncio.to_thread(thread.join, STALK_STOP_WAIT_S)
+
+
 # --- Protocol ----------------------------------------------------------------
 
 
@@ -1324,6 +1681,7 @@ def state_message(state: DeckState) -> dict[str, Any]:
         "game": state.game,
         "indicators": state.indicators,
         "switches": {switch_id: switch.position for switch_id, switch in state.switches.items()},
+        "stalk": stalk_view(state, STALK_JOURNAL_SHOWN),
     }
 
 
@@ -1416,7 +1774,10 @@ def create_app(state: DeckState, dash_pages: dict[int, Path]) -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         tasks = [asyncio.create_task(telemetry_loop(state)), asyncio.create_task(dash_loop(state)),
                  asyncio.create_task(watch_performance(state))]
+        stalk_stop = threading.Event()
+        stalk_thread = start_stalk(state, stalk_stop)
         yield
+        await stop_stalk(state, stalk_thread, stalk_stop)
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -1497,6 +1858,7 @@ def create_app(state: DeckState, dash_pages: dict[int, Path]) -> FastAPI:
             "game": state.game,
             "indicators": state.indicators,
             "switches": {switch_id: switch.position for switch_id, switch in state.switches.items()},
+            "stalk": stalk_view(state),
             "commit": state.commit,
             "uptime_s": round(time.monotonic() - state.started_at),
             "last_error": state.errors.last,
@@ -1610,6 +1972,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dash-port", type=int, default=DEFAULT_DASH_PORT, help="port of the Alpha Gen dials (v1)")
     parser.add_argument("--dash2-port", type=int, default=DEFAULT_DASH_V2_PORT, help="port of the Alpha Gen bars (v2)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--stalk-port", help="serial port of the turn-signal stalk (default: find the Arduino)")
     return parser.parse_args()
 
 
@@ -1621,6 +1984,8 @@ def main() -> None:
 
     try:
         config = load_config(args.config)
+        if args.stalk_port:
+            config["stalk"]["port"] = args.stalk_port
         if args.dry_run:
             set_button, vjoy_buttons = open_dry_run()
             read_telemetry = no_telemetry

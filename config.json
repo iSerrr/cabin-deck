@@ -3,6 +3,17 @@
   "tap_ms": 80,
   "switch_gap_ms": 150,
   "hold_timeout_s": 10,
+  "stalk": {
+    "enabled": true,
+    "usb_vid": 9025,
+    "usb_pid": 32822,
+    "port": null,
+    "baud": 115200,
+    "left": "cab_deck_btn_003",
+    "right": "cab_deck_btn_004",
+    "debounce_ms": 60,
+    "stale_s": 3.0
+  },
   "controls": [
     {"id": "lights", "label": "LIGHTS", "type": "switch", "positions": ["OFF", "PARK", "LOW"], "cyclic": true, "forward": "cab_deck_btn_001", "indicator": "lights", "position_source": "lights", "forward_action": "Light modes"},
     {"id": "cab_deck_btn_002", "label": "HIGH BEAM", "type": "tap", "indicator": "high_beam", "action": "High beam"},
