@@ -9,7 +9,8 @@ ADR in `docs/decisions/`.
 ```
 Tablet browser ──WS /ws──────────► server.py ──pyvjoy──► vJoy driver ──► ATS / ETS2
  (static/index.html, v3.html)        │   ▲
-                                     │   └── truck-telemetry (SCS SDK shared memory)
+                                     │   ├── truck-telemetry (SCS SDK shared memory)
+                                     │   └── pyserial ◄── Arduino Leonardo (turn-signal stalk, USB serial)
 Phone / tablet ──WS /ws/dash──────►  │
  (dash/index.html :8701,             │
   dash/v2.html    :8702)             ├── config.json (layout, validated at start)
@@ -40,6 +41,14 @@ performance watchdog.
 - **Telemetry.** On Windows, `truck-telemetry` reads the SCS SDK shared memory; the server turns it
   into indicators, switch positions, navigation, the delivery plan and the dash state, and pushes
   them to panels and dashes.
+- **Stalk.** A turn-signal lever on an Arduino (fixed firmware, USB `2341:8036`) prints its position
+  on a serial port. One reader thread finds the port, reads it and reconnects; it only posts lines to
+  the loop. On a debounced change of position the server taps the existing blinker controls
+  (`stalk.left` / `stalk.right` in the config) through the same tap path as the panel, after a fresh
+  telemetry read: a blinker already in the wanted state is not toggled, and one correction follows if
+  the game did not obey. The first position after a start or reconnect, the firmware's `CHECK` /
+  `RETURN TO CENTER` states, silence and disconnects never press anything. The lever's state goes to
+  panels in the `state` message (`stalk`) and to `/api/health`.
 - **Diagnostics.** `GET /api/health` (input mode, pressed buttons, clients, game state, commit,
   uptime, last error, performance) and `GET /api/logs?lines=N`. Panels report their JS errors as
   `client_error`.
@@ -71,6 +80,10 @@ show/hide, Ctrl+Shift+F10 edit mode (drag, resize, nudge). Position and options 
   stop, `git pull --ff-only`, venv and pip when needed, relaunch, or a `console.bat update` handover
   when the console's npm packages changed; the outcome survives the relaunch in
   `logs/console-update.json`), or `run.bat` as a fallback. There is no CI and no stage.
+
+- **The stalk is read over Serial, not as a HID joystick:** only the serial stream carries the ADC
+  value and the firmware's diagnostic states, and `pyserial` finds the port by USB ids on Windows and
+  macOS alike. The Arduino's own joystick buttons must stay unbound in the game.
 
 ## Phases
 
