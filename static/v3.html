@@ -56,7 +56,7 @@
   .setup-head { display: flex; justify-content: space-between; align-items: center; padding: 0 4px; }
   .setup-title { font-size: 12px; font-weight: 700; letter-spacing: .32em; color: rgba(228,220,196,.55); }
   .hint { font-size: 12px; font-weight: 600; letter-spacing: .1em; color: rgba(228,220,196,.4); }
-  .binds { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 10px; min-height: 0; }
+  .binds { grid-row: 2; grid-column: 1; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 10px; min-height: 0; }
   .bind, .btn {
     border-radius: 10px; cursor: pointer; background: linear-gradient(180deg, #15281F, #0E1B15);
     box-shadow: inset 0 0 0 1px rgba(160,182,170,.14), 0 10px 20px -10px rgba(0,0,0,.8);
@@ -83,6 +83,19 @@
   .slider input { width: 160px; accent-color: #8EE6BC; }
   .btn { height: 52px; padding: 0 22px; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; letter-spacing: .16em; color: #E4DCC4; text-decoration: none; }
 
+  #stalk-chip { min-width: 176px; white-space: nowrap; }
+  #stalk-card {
+    grid-row: 2; grid-column: 1; z-index: 1; display: none; min-height: 0; overflow: hidden; padding: 16px 20px;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 24px; border-radius: 10px; cursor: pointer;
+    background: linear-gradient(180deg, #15281F, #0E1B15); box-shadow: inset 0 0 0 1px rgba(160,182,170,.28), 0 10px 20px -10px rgba(0,0,0,.8);
+  }
+  #stalk-card.open { display: grid; }
+  #stalk-card > * { pointer-events: none; min-width: 0; min-height: 0; overflow: hidden; }
+  .stalk-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; align-content: start; align-items: baseline; margin-top: 12px; }
+  .stalk-fields .val { font-size: 15px; font-weight: 700; color: #E6E8EA; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  #stalk-journal { margin-top: 12px; font-size: 14px; font-weight: 600; line-height: 1.9; color: #E4DCC4; font-variant-numeric: tabular-nums; }
+  #stalk-journal > div { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+
   #rotate { display: none; position: fixed; inset: 0; z-index: 20; align-items: center; justify-content: center; background: #050806; font-size: 18px; letter-spacing: .16em; color: rgba(228,220,196,.5); }
   @media (orientation: portrait) { #rotate { display: flex; } }
 </style>
@@ -92,6 +105,25 @@
 <div id="setup"><div class="setup-in">
   <div class="setup-head"><div class="setup-title">SETUP · BIND CONTROLS</div><div class="hint">TAP = ONE PRESS OF THAT vJoy BUTTON</div></div>
   <div class="binds" id="binds"></div>
+  <div id="stalk-card">
+    <div>
+      <div class="setup-title">TURN SIGNAL STALK</div>
+      <div class="stalk-fields">
+        <div class="hint">LINK</div><div class="val" data-stalk="link"></div>
+        <div class="hint">PORT</div><div class="val" data-stalk="port"></div>
+        <div class="hint">STATUS</div><div class="val" data-stalk="status"></div>
+        <div class="hint">LEVER</div><div class="val" data-stalk="position"></div>
+        <div class="hint">RAW STATE</div><div class="val" data-stalk="raw"></div>
+        <div class="hint">BUTTON</div><div class="val" data-stalk="button"></div>
+        <div class="hint">ADC</div><div class="val" data-stalk="adc"></div>
+        <div class="hint">LAST SIGNAL</div><div class="val" data-stalk="signal"></div>
+      </div>
+    </div>
+    <div>
+      <div class="setup-title">JOURNAL</div>
+      <div id="stalk-journal"></div>
+    </div>
+  </div>
   <div class="feedback">
     <div class="hint">SOUND</div>
     <div class="opt" data-sound="true">ON</div><div class="opt" data-sound="false">OFF</div>
@@ -103,6 +135,7 @@
   <div class="setup-foot">
     <div class="slider"><div class="hint">BACKLIGHT</div><input id="bright" type="range" min="0.3" max="1" step="0.05"></div>
     <div class="grow"></div>
+    <div class="opt" id="stalk-chip">STALK —</div>
     <a class="btn" href="/">CLASSIC PANEL</a>
     <div class="btn" id="fs-btn">FULLSCREEN</div>
     <div class="btn" id="back-btn">BACK</div>
@@ -194,6 +227,7 @@ const model = {
   haptics: HAPTIC_MODES.includes(readStored(STORAGE.haptics, "strong")) ? readStored(STORAGE.haptics, "strong") : "strong",
   bright: Number(readStored(STORAGE.bright, 1)) || 1,
   drag: null,           // { id, x, position } while the wiper lever is held
+  stalk: null,          // turn-signal stalk diagnostics; null when the server sends none
   setupOpen: false,
 };
 
@@ -1851,11 +1885,57 @@ syncFeedbackOptions();
 pressable(document.getElementById("back-btn"), () => setSetupOpen(false));
 pressable(document.getElementById("fs-btn"), () => toggleFullscreen());
 
+// Turn-signal stalk diagnostics. The strings come from the server, so textContent only.
+const stalkCard = document.getElementById("stalk-card");
+
+function clockTime(epoch) {
+  return typeof epoch === "number" ? new Date(epoch * 1000).toTimeString().slice(0, 8) : "\u2014";
+}
+
+function stalkChipText(stalk) {
+  if (!stalk) return "STALK \u2014";
+  if (!stalk.enabled) return "STALK \u25CB DISABLED";
+  if (!stalk.connected) return "STALK \u25CB OFFLINE";
+  return `STALK \u25CF ${stalk.position || "\u2014"}`;
+}
+
+function renderStalk() {
+  const stalk = model.online ? model.stalk : null;
+  const chip = document.getElementById("stalk-chip");
+  chip.textContent = stalkChipText(stalk);
+  chip.classList.toggle("on", !!(stalk && stalk.connected));
+  if (!stalkCard.classList.contains("open")) return;
+  const info = stalk || {};
+  const diagnostic = info.raw && !["LEFT", "CENTER", "RIGHT"].includes(info.raw);
+  const values = {
+    link: stalk ? (info.connected ? "Connected" : "Disconnected") : null,
+    port: info.port, status: info.status, position: info.position,
+    raw: diagnostic ? info.raw : null, button: info.button, adc: info.adc,
+    signal: clockTime(info.last_signal),
+  };
+  for (const el of stalkCard.querySelectorAll("[data-stalk]")) el.textContent = String(values[el.dataset.stalk] ?? "\u2014");
+  const rows = [...(info.journal || [])].reverse().map((entry) => {
+    const row = document.createElement("div");
+    row.textContent = `${clockTime(entry.t)}  ${entry.from || "\u2014"} \u2192 ${entry.to || "\u2014"}  \u00B7 ${entry.action}`;
+    return row;
+  });
+  document.getElementById("stalk-journal").replaceChildren(...rows);
+}
+
+function setStalkCardOpen(open) {
+  stalkCard.classList.toggle("open", open);
+  renderStalk();
+}
+
+pressable(document.getElementById("stalk-chip"), () => { setStalkCardOpen(!stalkCard.classList.contains("open")); haptic(HAPTIC.ui); });
+pressable(stalkCard, () => { setStalkCardOpen(false); haptic(HAPTIC.ui); });
+
 function setSetupOpen(open) {
   if (model.setupOpen === open) return;
   releaseAllLocal(true);
   model.setupOpen = open;
   setupEl.classList.toggle("open", open);
+  if (!open) setStalkCardOpen(false);
   haptic(HAPTIC.ui);
   render();
 }
@@ -1984,6 +2064,7 @@ function dropSocket(ws) {
   if (model.online) haptic(HAPTIC.linkLost);
   model.online = false;
   model.pending = {};
+  renderStalk();
   render();
   if (reconnectTimer === null) {
     reconnectTimer = setTimeout(connect, reconnectDelay);
@@ -2033,6 +2114,8 @@ function applyState(state) {
     if (model.pending[id] === position) clearPending(id);
   }
   lastSwitches = model.switches;
+  model.stalk = state.stalk || null;
+  renderStalk();
 }
 
 function setPending(id, position) {
@@ -2321,6 +2404,20 @@ const demo = {
     }, 500);
     this.push();
   },
+  stalk() {
+    const now = Math.floor(Date.now() / 1000);
+    this.stalkSince ||= now;
+    const entry = (ago, from, to, action) => ({ t: this.stalkSince - ago, from, to, action });
+    return {
+      enabled: true, connected: true, status: "connected", port: "COM5", position: "LEFT", raw: "LEFT",
+      button: 1, adc: 336, last_signal: now,
+      journal: [
+        entry(42, null, "CENTER", "baseline, no command"), entry(31, "CENTER", "RIGHT", "right on"),
+        entry(27, "RIGHT", "CENTER", "right off"), entry(12, "CENTER", "CHECK", "diagnostic, no command"),
+        entry(4, "CENTER", "LEFT", "left on"), entry(3, "CENTER", "LEFT", "corrected"),
+      ],
+    };
+  },
   receive(message) {
     const st = this.st;
     if (message.event === "set") {
@@ -2370,6 +2467,7 @@ const demo = {
       : { level: "on", state: now, next: sel ? "hi" : "lo", value: sel });
     applyState({
       type: "state",
+      stalk: this.stalk(),
       game: { telemetry: true, active: true, paused: false },
       switches: { lights: st.lights, wipers: st.wipers, range: st.range, splitter: st.splitter },
       indicators: {
