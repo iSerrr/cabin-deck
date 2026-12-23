@@ -1636,7 +1636,7 @@ def stalk_view(state: DeckState, journal_size: int = STALK_JOURNAL_SIZE) -> dict
         "port": stalk.port,
         "position": stalk.position,
         "raw": stalk.raw,
-        "button": STALK_BUTTONS.get(stalk.position),
+        "button": STALK_BUTTONS.get(stalk.raw),     # what the firmware holds now, not the applied position
         "adc": stalk.adc,
         "last_signal": stalk.last_signal,
         "journal": list(stalk.journal)[-journal_size:],
